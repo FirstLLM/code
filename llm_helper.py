@@ -5,7 +5,7 @@ Default: Ollama (free, local). Set LLM_PROVIDER environment variable to switch.
 
 Supported providers:
 - ollama: Free local inference (default)
-- google: Google AI Studio (free tier)
+- sophea: Sophea (free model with daily limits; terms can change)
 - openrouter: OpenRouter (free models available)
 - openai: OpenAI API (paid)
 
@@ -21,17 +21,14 @@ through your environment, and select that provider before the import.
 """
 
 import os
-import json
 
 # Get provider from environment, default to ollama
 PROVIDER = os.getenv("LLM_PROVIDER", "ollama")
 
-# Model defaults per provider (verified 2026-11; see Appendix E)
-# Models and prices change monthly. If a default stops working, check the
-# provider's model list (Appendix E shows where) and override via model=...
+# Check model availability and pricing before overriding a default (Appendix E).
 DEFAULT_MODELS = {
     "ollama": "lfm3:latest",
-    "google": "gemini-3.5-flash-lite",
+    "sophea": "qwen4-35b-a3b:free",
     "openrouter": "openrouter/free",
     "openai": "gpt-6-luna"
 }
@@ -51,152 +48,27 @@ def chat(prompt, system="You are a helpful assistant.", temperature=0.7, model=N
     Returns:
         The assistant's response as a string
     """
-    model = model or DEFAULT_MODELS.get(PROVIDER)
-
-    if PROVIDER == "ollama":
-        return _chat_ollama(prompt, system, temperature, model)
-    elif PROVIDER == "google":
-        return _chat_google(prompt, system, temperature, model)
-    elif PROVIDER == "openrouter":
-        return _chat_openrouter(prompt, system, temperature, model)
-    elif PROVIDER == "openai":
-        return _chat_openai(prompt, system, temperature, model)
-    else:
-        raise ValueError(f"Unknown provider: {PROVIDER}. Use: ollama, google, openrouter, openai")
+    return chat_with_history([{"role": "user", "content": prompt}], system, temperature, model)
 
 
-def _chat_ollama(prompt, system, temperature, model):
-    """Chat using local Ollama server."""
-    import requests
-
-    url = os.getenv("OLLAMA_HOST", "http://localhost:11434") + "/api/chat"
-
-    response = requests.post(url, json={
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt}
-        ],
-        "stream": False,
-        "options": {"temperature": temperature}
-    }, timeout=120)
-
-    if response.status_code != 200:
-        raise RuntimeError(f"Ollama error: {response.text}")
-
-    return response.json()["message"]["content"]
+_HOSTED_URLS = {
+    "sophea": "https://platform.sophea.ai/api/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "openai": "https://api.openai.com/v1/chat/completions"
+}
 
 
-def _chat_google(prompt, system, temperature, model):
-    """Chat using Google AI Studio (Gemini)."""
-    return _google_generate([{"role": "user", "parts": [{"text": prompt}]}],
-                            system, temperature, model)
+def _explicit_auth(request):
+    """Use only the supplied headers; never substitute credentials from .netrc."""
+    return request
 
 
-def _google_generate(contents, system, temperature, model):
-    """Send a Gemini generateContent request and extract the reply text."""
-    import requests
-
-    api_key = os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        raise ValueError("Set GOOGLE_API_KEY environment variable. Get one at https://aistudio.google.com/")
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-
-    # Keep roles intact: the system prompt goes in system_instruction and
-    # the conversation in contents (role "user"/"model"), never flattened
-    # into one blob of text.
-    response = requests.post(url, json={
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": contents,
-        "generationConfig": {"temperature": temperature}
-    }, timeout=60)
-
-    if response.status_code != 200:
-        raise RuntimeError(f"Google AI error: {response.text}")
-
-    return _google_reply_text(response.json())
-
-
-def _google_reply_text(data):
-    """Extract text from a Gemini response; blocked/empty replies raise."""
-    block = data.get("promptFeedback", {}).get("blockReason")
-    if block:
-        raise RuntimeError(f"Google AI blocked the prompt ({block}). Rephrase your message.")
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Google AI returned no candidates (empty response). Try again or rephrase.")
-    candidate = candidates[0]
-    reason = candidate.get("finishReason", "")
-    if reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST"):
-        raise RuntimeError(f"Google AI blocked the response ({reason}). Rephrase your message.")
-    parts = candidate.get("content", {}).get("parts") or []
-    text = "".join(p.get("text", "") for p in parts)
-    if not text.strip():
-        raise RuntimeError(f"Google AI returned empty text (finishReason={reason or 'unknown'}). Try again.")
-    return text
-
-
-def _chat_openrouter(prompt, system, temperature, model):
-    """Chat using OpenRouter (access to many models)."""
-    import requests
-
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
-        raise ValueError("Set OPENROUTER_API_KEY environment variable. Get one at https://openrouter.ai/")
-
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        json={
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": temperature
-        },
-        timeout=60
-    )
-
-    if response.status_code != 200:
-        raise RuntimeError(f"OpenRouter error: {response.text}")
-
-    return response.json()["choices"][0]["message"]["content"]
-
-
-def _chat_openai(prompt, system, temperature, model):
-    """Chat using OpenAI API."""
-    import requests
-
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("Set OPENAI_API_KEY environment variable. Get one at https://platform.openai.com/")
-
-    response = requests.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        json={
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": temperature
-        },
-        timeout=60
-    )
-
-    if response.status_code != 200:
-        raise RuntimeError(f"OpenAI error: {response.text}")
-
-    return response.json()["choices"][0]["message"]["content"]
+def _hosted_headers():
+    key_name = PROVIDER.upper() + "_API_KEY"
+    api_key = os.getenv(key_name, "").strip(" \t\n\r\v\f")
+    if not api_key or not all("!" <= c <= "~" for c in api_key):
+        raise ValueError(f"Set {key_name} to a valid API key without spaces or control characters.")
+    return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
 
 def chat_with_history(messages, system="You are a helpful assistant.", temperature=0.7, model=None):
@@ -212,75 +84,65 @@ def chat_with_history(messages, system="You are a helpful assistant.", temperatu
     Returns:
         The assistant's response as a string
     """
-    model = model or DEFAULT_MODELS.get(PROVIDER)
-
     if PROVIDER == "ollama":
-        return _chat_history_ollama(messages, system, temperature, model)
-    elif PROVIDER in ("google", "openrouter", "openai"):
-        # OpenAI-compatible providers take messages; Gemini gets its own
-        # contents/system_instruction format inside the dispatcher below
-        return _chat_history_openai_format(messages, system, temperature, model)
+        url = os.getenv("OLLAMA_HOST", "http://localhost:11434") + "/api/chat"
+        headers = None
+        proxies = {"http": None, "https": None, "all": None}
+        timeout = 120
+        payload = {"stream": False, "options": {"temperature": temperature}}
+    elif PROVIDER in _HOSTED_URLS:
+        url = _HOSTED_URLS[PROVIDER]
+        headers = _hosted_headers()
+        proxies = None
+        timeout = 60
+        payload = {"temperature": temperature}
     else:
-        raise ValueError(f"Unknown provider: {PROVIDER}")
+        raise ValueError("Unknown provider. Use: ollama, sophea, openrouter, openai")
 
-
-def _chat_history_ollama(messages, system, temperature, model):
-    """Multi-turn chat with Ollama."""
     import requests
 
-    url = os.getenv("OLLAMA_HOST", "http://localhost:11434") + "/api/chat"
-
-    all_messages = [{"role": "system", "content": system}] + messages
-
-    response = requests.post(url, json={
-        "model": model,
-        "messages": all_messages,
-        "stream": False,
-        "options": {"temperature": temperature}
-    }, timeout=120)
-
-    if response.status_code != 200:
-        raise RuntimeError(f"Ollama error: {response.text}")
-
-    return response.json()["message"]["content"]
-
-
-def _chat_history_openai_format(messages, system, temperature, model):
-    """Multi-turn chat for OpenAI-compatible APIs."""
-    import requests
-
-    if PROVIDER == "google":
-        # Gemini speaks contents with roles: "user" stays, "assistant"
-        # becomes "model". System prompt goes in system_instruction.
-        contents = [
-            {"role": "model" if m["role"] == "assistant" else m["role"],
-             "parts": [{"text": m["content"]}]}
-            for m in messages
-        ]
-        return _google_generate(contents, system, temperature, model)
-
-    elif PROVIDER == "openrouter":
-        api_key = os.getenv("OPENROUTER_API_KEY")
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-
-    elif PROVIDER == "openai":
-        api_key = os.getenv("OPENAI_API_KEY")
-        url = "https://api.openai.com/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-
-    all_messages = [{"role": "system", "content": system}] + messages
-
-    response = requests.post(url, headers=headers, json={
-        "model": model,
-        "messages": all_messages,
-        "temperature": temperature
-    }, timeout=60)
+    payload["model"] = model or DEFAULT_MODELS[PROVIDER]
+    payload["messages"] = [{"role": "system", "content": system}, *messages]
+    # A redirect could forward the conversation to another server, even from localhost.
+    try:
+        response = requests.post(
+            url, headers=headers, auth=_explicit_auth, proxies=proxies,
+            json=payload, timeout=timeout, allow_redirects=False
+        )
+    except requests.Timeout:
+        raise requests.Timeout(f"{PROVIDER} request timed out.") from None
+    except requests.exceptions.SSLError:
+        raise requests.exceptions.SSLError(f"{PROVIDER} TLS connection failed.") from None
+    except requests.ConnectionError:
+        raise requests.ConnectionError(f"Could not connect to {PROVIDER}.") from None
+    except requests.RequestException:
+        raise RuntimeError(f"{PROVIDER} request failed.") from None
 
     if response.status_code != 200:
-        raise RuntimeError(f"{PROVIDER} error: {response.text}")
+        # Expose the status for callers without retaining credentials or response data.
+        status = requests.Response()
+        status.status_code = response.status_code
+        raise requests.HTTPError(f"{PROVIDER} error: HTTP {status.status_code}", response=status)
 
-    return response.json()["choices"][0]["message"]["content"]
+    try:
+        data = response.json()
+        if PROVIDER == "ollama":
+            if (not isinstance(data, dict) or "error" in data
+                    or data.get("done") is not True or data.get("done_reason") != "stop"):
+                raise RuntimeError("Ollama did not complete the response.")
+            message = data.get("message")
+            if (not isinstance(message, dict) or message.get("role") != "assistant"
+                    or "error" in message or ("tool_calls" in message and message["tool_calls"] != [])
+                    or ("tool_calls" in data and data["tool_calls"] != [])):
+                raise RuntimeError("Ollama did not return a plain assistant reply.")
+        else:
+            message = data["choices"][0]["message"]
+        text = message["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError(f"{PROVIDER} returned no usable reply.") from None
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError(f"{PROVIDER} returned empty text.")
+    return text
 
 
 # Quick test function
